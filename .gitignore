@@ -1,0 +1,22 @@
+# secrets and personal config: never commit
+*.env
+!config/*.env.example
+ask.env
+ha.env
+brain.env
+config/*.txt
+!config/*.txt.example
+
+# your data
+demo-vault/
+mac-brain/
+archive/
+sources/
+*.db
+*.sqlite
+*.log
+
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store

@@ -1,0 +1,4 @@
+# Hermes needs at least 64k context. Build once on the GPU PC:
+#   ollama create brain-qwen:64k -f Modelfile.brain-qwen
+FROM qwen3:30b-a3b
+PARAMETER num_ctx 65536

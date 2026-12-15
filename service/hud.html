@@ -1,0 +1,427 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>J.A.R.V.I.S.</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #03070c; overflow: hidden; color: #8fe3ff;
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+  #g { position: absolute; inset: 0; }
+  .vignette { position: absolute; inset: 0; pointer-events: none;
+    background: radial-gradient(ellipse at center, transparent 50%, rgba(0, 0, 0, .7)); }
+  .hud { position: absolute; pointer-events: none; text-shadow: 0 0 6px rgba(79, 209, 255, .6); }
+  #tl { top: 18px; left: 22px; }
+  #title { letter-spacing: .45em; font-size: 15px; color: #bff1ff; }
+  #state { font-size: 12px; letter-spacing: .25em; margin-top: 6px; opacity: .85; }
+  #state.speaking { color: #ffd27a; text-shadow: 0 0 8px rgba(255, 210, 122, .7); }
+  #recall { top: 18px; right: 22px; text-align: right; font-size: 12px; max-width: 42vw; line-height: 1.6; }
+  #recall div { transition: opacity 1.5s; }
+  #bl { bottom: 16px; left: 22px; font-size: 11px; opacity: .5; letter-spacing: .1em; }
+  #br { bottom: 16px; right: 22px; font-size: 11px; opacity: .5; letter-spacing: .15em; }
+  #err { top: 50%; width: 100%; text-align: center; font-size: 13px; color: #ff9a8a; }
+  body.minimal .hud:not(#err):not(#subs) { display: none; }
+  #subs { left: 50%; transform: translateX(-50%); bottom: 54px; width: min(1100px, 86vw); text-align: center;
+    font-family: -apple-system, "SF Pro Display", "Helvetica Neue", Arial, sans-serif; font-weight: 400;
+    font-size: calc(clamp(13px, 1.68vw, 24px) * var(--subsize, 1)); line-height: 1.45; letter-spacing: .01em;
+    color: rgba(143, 227, 255, .32); opacity: 0; transition: opacity .6s;
+    text-shadow: 0 0 10px rgba(0, 0, 0, .9), 0 0 2px rgba(0, 0, 0, .9); }
+  #subs.on { opacity: 1; }
+  #subs .said { color: #e9fbff; text-shadow: 0 0 12px rgba(79, 209, 255, .75), 0 0 2px rgba(0, 0, 0, .9); }
+  #subs .now { color: #ffe6a8; text-shadow: 0 0 14px rgba(255, 210, 122, .85), 0 0 2px rgba(0, 0, 0, .9); }
+</style>
+</head>
+<body>
+<div id="g"></div>
+<div class="vignette"></div>
+<div class="hud" id="tl"><div id="title">J.A.R.V.I.S.</div><div id="state">CONNECTING</div></div>
+<div class="hud" id="recall"></div>
+<div class="hud" id="bl"></div>
+<div class="hud" id="br"></div>
+<div class="hud" id="err"></div>
+<div class="hud" id="subs"></div>
+<script>
+(function () {
+  const P = new URLSearchParams(location.search);
+  const TOKEN = P.get("token") || "";
+  const FOLLOW = P.get("follow") !== "0";            // fly to the memories being used
+  const GLOW = parseFloat(P.get("glow") || "1.6") || 1.6;   // glow strength (1 = subtle, 2.5 = very bright)
+  const SUBS = P.get("subs") !== "0";                         // subtitles of what Jarvis says
+  if (P.get("subsize")) document.documentElement.style.setProperty("--subsize", P.get("subsize"));
+  const LAG = parseFloat(P.get("lag") || "0") || 0;
+  const SUBLAG = parseFloat(P.get("sublag") ?? "1") || 0;    // subtitles run this many seconds behind the pulse
+  const RING = P.get("ring") !== "0";                         // translucent circle around the network
+  const GRAVITY = parseFloat(P.get("gravity") || "1") || 1;  // pull toward the centre (higher = rounder, tighter)  // per-screen fine-tune of voice sync, in seconds (can be negative)
+  if (P.get("minimal") === "1") document.body.classList.add("minimal");
+
+  // ---- frame-rate cap: the screen redraws only as often as it needs to (big CPU saving on a Pi)
+  const LITE = P.get("lite") === "1";
+  const FPS_ACTIVE = parseFloat(P.get("fps") || (LITE ? "20" : "30"));       // listening / thinking / speaking
+  const FPS_IDLE = parseFloat(P.get("idlefps") || (LITE ? "6" : "15"));      // standing by: slow breathing only
+  let activeUntil = performance.now() + 15000;                               // full speed while the layout settles
+  const wake = (ms) => { activeUntil = Math.max(activeUntil, performance.now() + ms); };
+  const nativeRAF = window.requestAnimationFrame.bind(window);
+  window.requestAnimationFrame = (cb) => {
+    const fps = performance.now() < activeUntil ? FPS_ACTIVE : FPS_IDLE;
+    if (fps >= 55) return nativeRAF(cb);
+    const step = 1000 / fps, now = performance.now();
+    const next = Math.ceil((now + 1) / step) * step;                          // all callbacks share one frame grid
+    return setTimeout(() => nativeRAF(cb), next - now);
+  };
+  window.cancelAnimationFrame = (id) => { clearTimeout(id); };
+  const $ = (id) => document.getElementById(id);
+  const api = (path) => path + (path.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(TOKEN);
+
+  function loadLib(cb) {
+    const s = document.createElement("script");
+    s.src = "/static/force-graph.min.js";
+    s.onload = cb;
+    s.onerror = () => {                               // not installed locally: use the CDN
+      const c = document.createElement("script");
+      c.src = "https://cdn.jsdelivr.net/npm/force-graph@1/dist/force-graph.min.js";
+      c.onload = cb;
+      c.onerror = () => { $("err").textContent = "Couldn't load the graph library (see the setup notes)."; };
+      document.head.appendChild(c);
+    };
+    document.head.appendChild(s);
+  }
+
+  const COLORS = { me: "#ffd27a", project: "#4fd1ff", person: "#7fe0c9", topic: "#3b8fe0",
+                   style: "#c9a7ff", hub: "#6f8fa8", chat: "#2a7096", note: "#2aa889" };
+  const BASE = { me: 6, project: 2.8, person: 2.5, topic: 1.9, style: 2.8, hub: 2.2, chat: 1.1, note: 1.2 };
+  const PULSE = { me: 1.1, project: .8, person: .6, topic: .55, style: .7, hub: .5, chat: .35, note: .4 };
+
+  const S = { amp: 0, env: null, envStart: 0, step: .04, speakUntil: 0, listenUntil: 0,
+              hl: new Map(), hlLinks: new Set(), mode: "idle" };
+  let graph, nodesById = new Map();
+
+  function setState(mode, text) {
+    S.mode = mode;
+    const el = $("state");
+    el.textContent = text;
+    el.className = mode === "speaking" ? "speaking" : "";
+  }
+
+  function radius(n) {
+    const b = BASE[n.kind] || 1.5;
+    return n.kind === "chat" || n.kind === "note" ? b : b + Math.sqrt(n.deg || 0) * (n.kind === "me" ? .12 : .4);
+  }
+
+  function hexToRgb(h) { const v = parseInt(h.slice(1), 16); return [v >> 16 & 255, v >> 8 & 255, v & 255]; }
+  const RGB = Object.fromEntries(Object.entries(COLORS).map(([k, v]) => [k, hexToRgb(v)]));
+  const GOLD = hexToRgb("#ffd27a");
+
+  function draw(n, ctx, scale) {
+    if (!Number.isFinite(n.x) || !Number.isFinite(n.y)) return;   // not placed yet
+    const now = performance.now();
+    const breath = .5 + .5 * Math.sin(now / 1700 + (n.seed || 0));
+    const a = S.amp;
+    const hl = S.hl.get(n.id);
+    const zs = 1 / Math.sqrt(Math.max(1, scale));          // zooming in doesn't balloon the nodes
+    let r = radius(n) * zs * (1 + a * (PULSE[n.kind] || .4) + .05 * breath);
+    // vibration: a tiny per-node shimmer that grows with his voice (drawing only, physics untouched)
+    const j = a * Math.max(.6, radius(n) * .35) / Math.max(1, scale);
+    const x = n.x + Math.sin(now / 31 + (n.seed || 0) * 7) * j;
+    const y = n.y + Math.cos(now / 37 + (n.seed || 0) * 5) * j;
+    const rgb = hl ? GOLD : (RGB[n.kind] || [120, 160, 200]);
+    const big = n.kind === "me" || n.kind === "project" || n.kind === "style" || n.kind === "hub" || hl;
+    if (big && (!LITE || n.kind === "me" || hl)) {   // glow, added on top of what's behind it (light adds up)
+      const core = n.kind === "me";
+      const gr = r * (core ? 6 + 16 * a : big ? 4 + 4 * a : 3 + 3 * a);
+      const ga = GLOW * (hl ? .5 : core ? .3 : .16) * (.45 + 1.1 * a + .25 * breath);
+      const g = ctx.createRadialGradient(x, y, 0, x, y, gr);
+      g.addColorStop(0, `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${Math.min(.95, ga)})`);
+      g.addColorStop(.35, `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${Math.min(.5, ga * .4)})`);
+      g.addColorStop(1, `rgba(${rgb[0]},${rgb[1]},${rgb[2]},0)`);
+      ctx.globalCompositeOperation = "lighter";
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.arc(x, y, gr, 0, 2 * Math.PI); ctx.fill();
+      ctx.globalCompositeOperation = "source-over";
+    }
+    const alpha = n.kind === "chat" || n.kind === "note" ? .7 + .3 * a : .92;
+    ctx.fillStyle = `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${hl ? 1 : alpha})`;
+    ctx.beginPath(); ctx.arc(x, y, r, 0, 2 * Math.PI); ctx.fill();
+    if (hl) {                                          // expanding rings on memories in use
+      const p = ((now - hl.start) % 1400) / 1400;
+      ctx.strokeStyle = `rgba(255,210,122,${.7 * (1 - p)})`;
+      ctx.lineWidth = 1.2 / scale;
+      ctx.beginPath(); ctx.arc(x, y, r + p * 18, 0, 2 * Math.PI); ctx.stroke();
+    }
+    if (n.kind === "me" && now < S.listenUntil) {      // listening: ripples from the core
+      for (let k = 0; k < 3; k++) {
+        const p = (((now / 1100) + k / 3) % 1);
+        ctx.strokeStyle = `rgba(143,227,255,${.6 * (1 - p)})`;
+        ctx.lineWidth = 1.5 / scale;
+        ctx.beginPath(); ctx.arc(x, y, r + p * 60, 0, 2 * Math.PI); ctx.stroke();
+      }
+    }
+    if ((n.kind === "me" || n.kind === "project" || n.kind === "hub" || hl) && (scale > .45 || n.kind === "me" || hl)) {
+      ctx.font = `${10 / scale}px ui-monospace, Menlo, monospace`;
+      ctx.fillStyle = hl ? "rgba(255,226,160,.95)" : "rgba(175,235,255,.7)";
+      ctx.textAlign = "center";
+      ctx.fillText(n.label, x, y + r + 9 / scale);
+    }
+  }
+
+  function linkColor(l) {
+    if (S.hlLinks.has(l)) return "rgba(255,210,122,.55)";
+    return `rgba(79,209,255,${Math.min(.9, .13 + .05 * Math.sin(performance.now() / 1700) + S.amp * .3 * GLOW)})`;
+  }
+
+  function tick() {
+    const now = performance.now();
+    let target = 0;
+    if (S.env && now < S.envStart) {
+      target = 0;                                      // waiting for the audio to actually start
+    } else if (S.env && now < S.speakUntil) {
+      const i = Math.floor((now - S.envStart) / 1000 / S.step);
+      target = S.env[Math.min(Math.max(i, 0), S.env.length - 1)] || 0;
+    } else if (S.mode === "speaking") {
+      S.env = null; setState("idle", "STANDING BY");
+      if (FOLLOW && graph) graph.zoomToFit(1500, 70);
+    }
+    S.amp += (target - S.amp) * (target > S.amp ? .55 : .18);   // fast attack, gentle release
+    let changed = false;
+    for (const [id, h] of S.hl) if (now > h.until) { S.hl.delete(id); changed = true; }
+    if (changed) refreshLinks();
+    if (S.mode === "thinking" && !S.hl.size && now > S.speakUntil) setState("idle", "STANDING BY");
+    subsTick(now);
+    $("br").textContent = new Date().toLocaleTimeString();
+    requestAnimationFrame(tick);
+  }
+
+  // ---- subtitles: words light up as he says them; progress follows his voice, so pauses don't drift
+  const SUB = { pages: [], cum: null, total: 0, lastKey: "", hideAt: 0 };
+  function cleanText(t) {
+    return (t || "").replace(/```[\s\S]*?```/g, " ").replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+      .replace(/[*_#`>]+/g, "").replace(/\s+/g, " ").trim();
+  }
+  function subsStart(text, env) {
+    const words = cleanText(text).split(" ").filter(Boolean);
+    SUB.pages = []; SUB.total = 0; SUB.lastKey = "";
+    if (!SUBS || !words.length) { $("subs").classList.remove("on"); return; }
+    const maxChars = innerWidth < 700 ? 70 : 130;   // about two lines per page
+    let page = [], len = 0;
+    words.forEach((w, i) => {
+      page.push({ w, start: SUB.total }); SUB.total += w.length + 1; len += w.length + 1;
+      const sentenceEnd = /[.!?:;]$/.test(w) && len > maxChars * .55;
+      if (len >= maxChars || sentenceEnd || i === words.length - 1) { SUB.pages.push(page); page = []; len = 0; }
+    });
+    const voiced = env.map((e) => (e > .06 ? 1 : 0.08));    // silence advances the text only a little
+    let acc = 0; SUB.cum = voiced.map((v) => (acc += v));
+    SUB.cum = SUB.cum.map((c) => c / acc);
+    SUB.hideAt = 0;
+  }
+  function subsTick(now) {
+    const box = $("subs");
+    if (!SUB.pages.length) return;
+    let prog;
+    const ts = now - SUBLAG * 1000;
+    if (ts < S.envStart) prog = 0;
+    else if (ts < S.speakUntil) {
+      const i = Math.min(SUB.cum.length - 1, Math.floor((ts - S.envStart) / 1000 / S.step));
+      prog = SUB.cum[i];
+    } else {
+      prog = 1;
+      if (!SUB.hideAt) SUB.hideAt = now + 2500;
+      if (now < S.speakUntil) SUB.hideAt = 0;
+      if (now > SUB.hideAt) { box.classList.remove("on"); SUB.pages = []; return; }
+    }
+    const pos = prog * SUB.total;
+    let pi = SUB.pages.findIndex((p) => { const last = p[p.length - 1]; return pos <= last.start + last.w.length; });
+    if (pi < 0) pi = SUB.pages.length - 1;
+    const page = SUB.pages[pi];
+    let k = 0; while (k < page.length && page[k].start + page[k].w.length <= pos) k++;
+    const key = pi + ":" + k;
+    if (key === SUB.lastKey) return;
+    SUB.lastKey = key;
+    box.innerHTML = "";
+    page.forEach((o, j) => {
+      const span = document.createElement("span");
+      span.textContent = o.w + " ";
+      if (j < k) span.className = "said"; else if (j === k && prog < 1) span.className = "now";
+      else if (prog >= 1) span.className = "said";
+      box.appendChild(span);
+    });
+    box.classList.add("on");
+  }
+
+  // ---- the ring: a faint circle around the whole network, with a slowly turning outer tick ring
+  const RG = { x: 0, y: 0, r: 0, n: 0 };
+  function drawRing(ctx, scale) {
+    if (!RING || !graph) return;
+    if (RG.n++ % 10 === 0) {                              // measuring the network is costly; every 10th frame is plenty
+      const ns = graph.graphData().nodes.filter((n) => Number.isFinite(n.x));
+      if (!ns.length) return;
+      let cx = 0, cy = 0;
+      ns.forEach((n) => { cx += n.x; cy += n.y; }); cx /= ns.length; cy /= ns.length;
+      const d = ns.map((n) => Math.hypot(n.x - cx, n.y - cy)).sort((a, b) => a - b);
+      RG.tx = cx; RG.ty = cy; RG.tr = d[Math.floor(d.length * .97)] + 30;   // ignore the odd far-flung node
+      if (!RG.r) Object.assign(RG, { x: cx, y: cy, r: RG.tr });
+    }
+    if (!RG.r) return;
+    RG.x += (RG.tx - RG.x) * .08; RG.y += (RG.ty - RG.y) * .08; RG.r += (RG.tr - RG.r) * .08;
+    const now = performance.now(), a = S.amp, px = 1 / scale;
+    const r = RG.r * (1 + a * .015);
+    // soft inner fill
+    const g = ctx.createRadialGradient(RG.x, RG.y, r * .55, RG.x, RG.y, r);
+    g.addColorStop(0, "rgba(79,209,255,0)");
+    g.addColorStop(1, `rgba(79,209,255,${.035 + a * .05})`);
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(RG.x, RG.y, r, 0, 2 * Math.PI); ctx.fill();
+    // main border
+    ctx.strokeStyle = `rgba(110,215,255,${.22 + a * .35})`;
+    ctx.lineWidth = 1.2 * px;
+    ctx.beginPath(); ctx.arc(RG.x, RG.y, r, 0, 2 * Math.PI); ctx.stroke();
+    // faint second border, a little outside
+    ctx.strokeStyle = `rgba(110,215,255,${.08 + a * .15})`;
+    ctx.lineWidth = 6 * px;
+    ctx.beginPath(); ctx.arc(RG.x, RG.y, r + 9 * px, 0, 2 * Math.PI); ctx.stroke();
+    if (LITE) return;
+    // turning tick ring with two brighter arcs
+    const rot = now / 24000 * 2 * Math.PI, ro = r + 20 * px;
+    ctx.strokeStyle = `rgba(110,215,255,${.25 + a * .3})`;
+    ctx.lineWidth = 1 * px;
+    ctx.beginPath();
+    for (let i = 0; i < 120; i++) {
+      const t = rot + i / 120 * 2 * Math.PI, len = (i % 10 === 0 ? 7 : 3) * px;
+      ctx.moveTo(RG.x + Math.cos(t) * ro, RG.y + Math.sin(t) * ro);
+      ctx.lineTo(RG.x + Math.cos(t) * (ro + len), RG.y + Math.sin(t) * (ro + len));
+    }
+    ctx.stroke();
+    ctx.strokeStyle = `rgba(150,230,255,${.35 + a * .4})`;
+    ctx.lineWidth = 2 * px;
+    [0, Math.PI].forEach((o) => {
+      ctx.beginPath(); ctx.arc(RG.x, RG.y, ro + 12 * px, -rot * 1.6 + o, -rot * 1.6 + o + .5); ctx.stroke();
+    });
+  }
+
+  function refreshLinks() {
+    S.hlLinks.clear();
+    if (!graph) return;
+    for (const l of graph.graphData().links) {
+      const s = typeof l.source === "object" ? l.source.id : l.source;
+      const t = typeof l.target === "object" ? l.target.id : l.target;
+      if (S.hl.has(s) || S.hl.has(t)) S.hlLinks.add(l);
+    }
+    graph.linkDirectionalParticles((l) => (S.hlLinks.has(l) ? 2 : 0));
+  }
+
+  function showLabels(labels) {
+    const box = $("recall");
+    box.innerHTML = "";
+    (labels || []).slice(0, 5).forEach((t) => {
+      const d = document.createElement("div");
+      d.textContent = "▸ " + t;
+      box.appendChild(d);
+    });
+    setTimeout(() => { for (const d of box.children) d.style.opacity = 0; }, 9000);
+  }
+
+  function onEvent(ev) {
+    const now = performance.now();
+    wake(ev.type === "speaking" ? ((ev.duration || 10) + (ev.delay || 0) + SUBLAG + 4) * 1000 : 14000);
+    if (ev.type === "listening") {
+      S.listenUntil = now + 8000;
+      setState("listening", "LISTENING");
+    } else if (ev.type === "recall") {
+      const ids = (ev.nodes || []).filter((id) => nodesById.has(id));
+      ids.forEach((id) => S.hl.set(id, { start: now, until: now + 12000 }));
+      refreshLinks();
+      showLabels(ev.labels);
+      if (S.mode !== "speaking") setState("thinking", "ACCESSING MEMORY");
+      if (FOLLOW && ids.length) {
+        const pts = ids.map((id) => nodesById.get(id)).filter((n) => n.x !== undefined);
+        if (pts.length) {
+          const cx = pts.reduce((s, n) => s + n.x, 0) / pts.length;
+          const cy = pts.reduce((s, n) => s + n.y, 0) / pts.length;
+          graph.centerAt(cx, cy, 1200);
+          graph.zoom(Math.min(4, Math.max(1.6, graph.zoom() * 1.6)), 1200);
+        }
+      }
+    } else if (ev.type === "speaking") {
+      S.env = ev.env; S.step = ev.step || .04;
+      const lag = (ev.delay || 0) + LAG;               // the Shortcut starts playing a moment after this arrives
+      S.envStart = now + lag * 1000;
+      S.speakUntil = S.envStart + (ev.duration || ev.env.length * S.step) * 1000;
+      S.listenUntil = 0;
+      subsStart(ev.text, ev.env);
+      setState("speaking", "SPEAKING");
+    } else if (ev.type === "idle") {
+      S.listenUntil = 0;
+      if (S.mode !== "speaking") setState("idle", "STANDING BY");
+    }
+  }
+
+  function connect() {
+    const es = new EventSource(api("/events"));
+    es.onopen = () => { if (S.mode === "idle" || $("state").textContent === "CONNECTING") setState("idle", "STANDING BY"); };
+    es.onmessage = (m) => { try { onEvent(JSON.parse(m.data)); } catch (e) { /* ignore bad events */ } };
+    es.onerror = () => setState(S.mode, "RECONNECTING");
+  }
+
+  function start(data) {
+    data.nodes.forEach((n, i) => { n.seed = (i * 9301 + 49297) % 233280 / 233280 * 6.283; nodesById.set(n.id, n); });
+    const counts = data.nodes.reduce((c, n) => (c[n.kind] = (c[n.kind] || 0) + 1, c), {});
+    $("bl").textContent = `${counts.project || 0} projects · ${counts.topic || 0} topics · ` +
+      `${counts.chat || 0} conversations · ${counts.note || 0} notes`;
+    const maxDpr = parseFloat(P.get("dpr") || (LITE ? "1" : "2"));
+    if (window.devicePixelRatio > maxDpr) Object.defineProperty(window, "devicePixelRatio", { get: () => maxDpr });
+    graph = ForceGraph()($("g"))
+      .graphData(data)
+      .backgroundColor("rgba(0,0,0,0)")
+      .nodeId("id")
+      .nodeLabel((n) => n.label)
+      .nodeCanvasObject(draw)
+      .nodePointerAreaPaint((n, color, ctx) => { ctx.fillStyle = color; ctx.beginPath(); ctx.arc(n.x, n.y, radius(n) + 2, 0, 2 * Math.PI); ctx.fill(); })
+      .linkColor(linkColor)
+      .linkWidth((l) => (S.hlLinks.has(l) ? 1.4 : .5 + S.amp * .6))
+      .linkDirectionalParticles(0)
+      .linkDirectionalParticleWidth(2.2)
+      .linkDirectionalParticleSpeed(.006)
+      .linkDirectionalParticleColor(() => "#ffd27a")
+      .enableNodeDrag(false)
+      .enablePointerInteraction(P.get("hover") === "1")   // hover needs a second hidden redraw every frame
+      .autoPauseRedraw(false)
+      .cooldownTicks(600)
+      .maxZoom(3.5)
+      .d3VelocityDecay(.35)
+      .onRenderFramePre(drawRing)
+      .onEngineStop(() => graph.zoomToFit(1200, RING ? 110 : 70));
+    // Obsidian-style layout: everything is gently pulled toward the centre, so the brain settles into a round disc
+    const small = (n) => n.kind === "chat" || n.kind === "note";
+    graph.d3Force("charge").strength((n) => (small(n) ? -9 : n.kind === "me" ? -150 : n.kind === "hub" ? -60 : -60))
+      .distanceMax(320);
+    graph.d3Force("link").distance((l) => {
+      const k = [l.source.kind, l.target.kind];
+      return k.includes("chat") || k.includes("note") ? 14 : k.includes("hub") ? 55 : k.includes("me") ? 60 : 38;
+    }).strength((l) => (l.source.kind === "me" || l.target.kind === "me" ? .25 : .7));
+    let gNodes = [];
+    const gravity = (alpha) => {
+      for (const n of gNodes) {
+        const k = .02 * GRAVITY * Math.max(alpha, .03) * (small(n) ? 1 : 1.3);
+        n.vx -= n.x * k; n.vy -= n.y * k;
+      }
+    };
+    gravity.initialize = (ns) => { gNodes = ns; };
+    graph.d3Force("center", null);
+    graph.d3Force("gravity", gravity);
+    const resize = () => graph.width(innerWidth).height(innerHeight);
+    addEventListener("resize", resize); resize();
+    setState("idle", "STANDING BY");
+    requestAnimationFrame(tick);
+    connect();
+    setInterval(() => fetch(api("/graph")).then((r) => r.json()).then((d) => {   // pick up new memories hourly
+      if (d.nodes.length !== data.nodes.length) location.reload();
+    }).catch(() => {}), 3600 * 1000);
+  }
+
+  if (!TOKEN) { $("err").textContent = "Add ?token=YOUR_TOKEN to the address (the TOKEN line in ask.env)."; return; }
+  loadLib(() => fetch(api("/graph"))
+    .then((r) => { if (!r.ok) throw new Error(r.status === 401 ? "Wrong token" : "HTTP " + r.status); return r.json(); })
+    .then(start)
+    .catch((e) => { $("err").textContent = "Couldn't load the memory graph: " + e.message; }));
+})();
+</script>
+</body>
+</html>

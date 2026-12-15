@@ -1,0 +1,30 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.10", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install ffmpeg (decodes reply audio for the HUD tests)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - name: Install pytest
+        run: pip install pytest
+      - name: Compile every script
+        run: python -m py_compile tools/*.py service/*.py integrations/*/*.py demo/*.py
+      - name: Check shell scripts
+        run: for f in schedules/*.sh; do bash -n "$f"; done
+      - name: Tests
+        run: pytest -q
