@@ -7,7 +7,7 @@ if pgrep -f "hermes .*brain-deep" >/dev/null; then echo "a brain-deep session is
 "$HOME/bin/brain-snapshot.sh"
 "$HOME/bin/brain-deep-prep.sh"
 cd "$HOME/mac-brain/tools/brain-archive" || exit 1
-python3 brain_classify.py --hours 1.5                     # label new chats (answered/dropped/...)
+python3 brain_classify.py --hours 1.5 --redo-stale        # label new chats, and ones that changed since (answered/dropped/...)
 python3 brain_index.py | tail -1
 python3 brain_digest.py | head -1
 HOURS=2.5 "$HOME/bin/brain-digest-fill.sh"                 # file digests that gained chats

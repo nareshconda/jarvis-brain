@@ -18,6 +18,8 @@ GET /events?token=...            -> live events (Server-Sent Events): listening,
 POST /speak  (body = reply audio) -> measures the reply's loudness and tells every HUD to pulse with it
 GET /speak?url=<reply audio>     -> same, fetching the audio from Jarvis (only if it needs no sign-in)
 GET /event?type=listening|idle   -> lets the wake script report what it's doing
+GET /desk/state                  -> desk voice status (proxied from jarvis-voice-ws :8770) for the HUD controls
+POST /desk/cmd  (JSON body)      -> {"action": "toggle_mic"|"set_interject"|"desk_mute", ...} relayed to :8770
 
 Token: X-Token header or token= parameter. Settings come from ask.env beside this file.
 Never writes to the vault.
@@ -29,6 +31,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -57,7 +60,6 @@ PORT = int(CFG.get("PORT", "8787"))
 TOOLS = Path(CFG.get("BRAIN_TOOLS", str(VAULT / "tools" / "brain-archive")))
 LOG = Path(CFG.get("LOG", str(Path.home() / "Library" / "Logs" / "mac-brain-ask.log")))
 RECALL_MIN = float(CFG.get("RECALL_MIN", "0.70"))
-OWNER = CFG.get("OWNER", "the owner")
 WORDS_CAP = 1500
 
 sys.path.insert(0, str(TOOLS))
@@ -65,6 +67,24 @@ sys.path.insert(0, str(HERE))
 import hud                         # noqa: E402  (HUD graph, events and voice envelopes)
 GRAPH = hud.GraphCache(VAULT)
 BROKER = hud.Broker()
+OWNER = CFG.get("OWNER", "the owner")
+DESK_URL = CFG.get("DESK_URL", "http://127.0.0.1:8770").rstrip("/")
+
+
+def desk_call(path, body=None):
+    """Proxy to the local jarvis-voice-ws server so the HUD stays same-origin (works over HA ingress / HTTPS)."""
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(DESK_URL + path, data=data, method="POST" if data is not None else "GET",
+                                 headers={"Content-Type": "application/json", "X-Remote-Origin": "brain-hud"})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+    except Exception as e:
+        return 502, json.dumps({"ok": False, "connected": False, "error": f"voice server unreachable: {e}"}).encode()
+
+
 SPEAK_HOSTS = {h.strip() for h in CFG.get("SPEAK_HOSTS", "").split(",") if h.strip()}
 try:
     import brain_recall            # the archive search from the chat-archive tools
@@ -75,7 +95,8 @@ _recall_lock = threading.Lock()
 
 STOP = set("""a an and are as at be by can could did do does for from had has have how i i'm in is it
 its me my of on or so that the their them then there these they this to was we were what when where
-which who why will with would you your about any some just get got like know want need tell""".split())
+which who why will with would you your about any some just get got like know want need tell
+give show find please last time ever one did done much many""".split())
 
 
 def log(entry):
@@ -250,12 +271,16 @@ def notes(q, k=3):
         except OSError:
             continue
         name = str(p.relative_to(root))[:-3]
-        score = 3 * len(qw & set(words(name))) + len(qw & set(words(text)))
+        in_name = qw & set(words(name))
+        in_text = qw & set(words(text))
+        score = 3 * len(in_name) + len(in_text)
         if score:
-            scored.append((score, p.stat().st_mtime, name, text))
+            scored.append((score, p.stat().st_mtime, name, text, sorted(in_name | in_text)))
     scored.sort(key=lambda s: (-s[0], -s[1]))
-    out = [{"note": name, "updated": time.strftime("%Y-%m-%d", time.localtime(mt)), "text": trim(text.strip(), 300)}
-           for _, mt, name, text in scored[:k]]
+    # score and matched words let callers keep only strong matches when the user didn't ask for notes outright
+    out = [{"note": name, "updated": time.strftime("%Y-%m-%d", time.localtime(mt)), "text": trim(text.strip(), 300),
+            "score": sc, "matched": m}
+           for sc, mt, name, text, m in scored[:k]]
     log({"t": round(time.time()), "notes": q, "hits": [o["note"] for o in out]})
     BROKER.publish({"type": "recall", "query": q[:120], "nodes": hud.node_ids_for("notes", out),
                     "labels": [o["note"] for o in out]})
@@ -348,6 +373,40 @@ class Handler(BaseHTTPRequestHandler):
         token = self.headers.get("X-Token") or (qs.get("token") or [""])[0]
         if not TOKEN or token != TOKEN:
             return self.send(401, "bad token\n")
+        if url.path == "/desk/cmd":
+            try:
+                size = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(size).decode("utf-8", "replace")) if 0 < size <= 65536 else None
+            except Exception:
+                body = None
+            if not isinstance(body, dict) or body.get("action") not in ("toggle_mic", "set_interject", "desk_mute"):
+                return self.send(400, json.dumps({"ok": False, "error": "bad action"}), "application/json")
+            code, data = desk_call("/api/desk/remote", body)
+            return self.send(code, data.decode("utf-8", "replace"), "application/json")
+        if url.path == "/speak_envelope":
+            try:
+                size = int(self.headers.get("Content-Length") or 0)
+                if not 0 < size <= 2 * 1024 * 1024:
+                    return self.send(400, "send JSON envelope body\n")
+                payload = json.loads(self.rfile.read(size).decode("utf-8", "replace"))
+                raw_env = payload.get("env")
+                if not isinstance(raw_env, list):
+                    return self.send(400, "env must be a list\n")
+                env = [round(max(0.0, min(1.0, float(x))), 3) for x in raw_env[:15000]]
+                step = max(0.01, min(0.5, float(payload.get("step") or 0.04)))
+                duration = max(
+                    0.0,
+                    float(payload["duration"]) if payload.get("duration") is not None else round(len(env) * step, 2),
+                )
+                eff_qs = dict(qs)
+                if "delay" in payload and payload["delay"] is not None:
+                    eff_qs["delay"] = [str(payload["delay"])]
+                text = str(payload.get("text") or (qs.get("text") or [""])[0])
+                self.publish_speaking(env, step, duration, eff_qs, text)
+                return self.send(200, json.dumps({"duration": duration, "frames": len(env)}), "application/json")
+            except Exception as e:
+                log({"t": round(time.time()), "error": str(e), "path": "POST /speak_envelope"})
+                return self.send(500, f"error: {e}\n")
         if url.path != "/speak":
             return self.send(404, "not found\n")
         try:
@@ -408,6 +467,12 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if url.path == "/status":
                 return self.send(200, status())
+            if url.path == "/desk/state":
+                code, data = desk_call("/api/desk/state")
+                if code != 200:
+                    log({"t": round(time.time()), "desk_state": code, "client": self.client_address[0],
+                         "body": data[:120].decode("utf-8", "replace")})
+                return self.send(code, data.decode("utf-8", "replace"), "application/json")
             if url.path == "/graph":
                 return self.send(200, json.dumps(GRAPH.get(), ensure_ascii=False), "application/json")
             if url.path == "/events":

@@ -24,5 +24,6 @@ for db in "$HOME/.local/share/opencode/opencode.db:--opencode" "$HOME/.gemini/an
   f="${db%%:*}"; flag="${db##*:}"
   [ -f "$f" ] && python3 brain_import.py "$flag" "$f" | head -1     # this Mac's own copies, read-only
 done
+python3 brain_notes_sync.py | head -1
 python3 brain_index.py | tail -1
 "$HOME/bin/brain-tidy.sh"
