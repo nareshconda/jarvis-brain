@@ -28,6 +28,8 @@
     text-shadow: 0 0 10px rgba(0, 0, 0, .9), 0 0 2px rgba(0, 0, 0, .9); }
   #subs.on { opacity: 1; }
   #subs .said { color: #e9fbff; text-shadow: 0 0 12px rgba(79, 209, 255, .75), 0 0 2px rgba(0, 0, 0, .9); }
+  #state.listening { color: #bff6ff; text-shadow: 0 0 8px rgba(127, 232, 255, .85); }
+  #state.muted { color: #ff9a8a; text-shadow: 0 0 8px rgba(255, 120, 100, .55); }
   #subs .now { color: #ffe6a8; text-shadow: 0 0 14px rgba(255, 210, 122, .85), 0 0 2px rgba(0, 0, 0, .9); }
 </style>
 </head>
@@ -95,11 +97,15 @@
               hl: new Map(), hlLinks: new Set(), mode: "idle" };
   let graph, nodesById = new Map();
 
+  const D = { known: false, connected: false, muted: false, session: false, uiState: "", direct: false, sseOpen: false };
+  const idleLabel = () => (D.known && D.muted ? "MUTED" : "STANDING BY");
+  const idleMode = () => (D.known && D.muted ? "muted" : "idle");
+
   function setState(mode, text) {
     S.mode = mode;
     const el = $("state");
     el.textContent = text;
-    el.className = mode === "speaking" ? "speaking" : "";
+    el.className = mode === "speaking" ? "speaking" : mode === "listening" ? "listening" : mode === "muted" ? "muted" : "";
   }
 
   function radius(n) {
@@ -177,14 +183,31 @@
       const i = Math.floor((now - S.envStart) / 1000 / S.step);
       target = S.env[Math.min(Math.max(i, 0), S.env.length - 1)] || 0;
     } else if (S.mode === "speaking") {
-      S.env = null; setState("idle", "STANDING BY");
+      S.env = null;
+      if (D.session && !D.muted) {
+        S.listenUntil = now + 11000;
+        setState("listening", "LISTENING");
+      } else {
+        setState(idleMode(), idleLabel());
+      }
       if (FOLLOW && graph) graph.zoomToFit(1500, 70);
     }
     S.amp += (target - S.amp) * (target > S.amp ? .55 : .18);   // fast attack, gentle release
+    if (S.mode === "listening" && !D.session && S.listenUntil > 0 && now > S.listenUntil) {
+      S.listenUntil = 0;
+      setState(idleMode(), idleLabel());
+    }
     let changed = false;
     for (const [id, h] of S.hl) if (now > h.until) { S.hl.delete(id); changed = true; }
     if (changed) refreshLinks();
-    if (S.mode === "thinking" && !S.hl.size && now > S.speakUntil) setState("idle", "STANDING BY");
+    if (S.mode === "thinking" && !S.hl.size && now > S.speakUntil && (!S.thinkUntil || now > S.thinkUntil)) {
+      if (D.session && !D.muted) {
+        S.listenUntil = now + 11000;
+        setState("listening", "LISTENING");
+      } else {
+        setState(idleMode(), idleLabel());
+      }
+    }
     subsTick(now);
     $("br").textContent = new Date().toLocaleTimeString();
     requestAnimationFrame(tick);
@@ -322,13 +345,21 @@
     const now = performance.now();
     wake(ev.type === "speaking" ? ((ev.duration || 10) + (ev.delay || 0) + SUBLAG + 4) * 1000 : 14000);
     if (ev.type === "listening") {
-      S.listenUntil = now + 8000;
+      S.listenUntil = now + 12000;
+      S.thinkUntil = 0;
       setState("listening", "LISTENING");
+    } else if (ev.type === "thinking") {
+      S.listenUntil = 0;
+      S.thinkUntil = now + 20000;
+      if (S.mode !== "speaking" && $("state").textContent !== "ACCESSING MEMORY") {
+        setState("thinking", "THINKING");
+      }
     } else if (ev.type === "recall") {
       const ids = (ev.nodes || []).filter((id) => nodesById.has(id));
       ids.forEach((id) => S.hl.set(id, { start: now, until: now + 12000 }));
       refreshLinks();
       showLabels(ev.labels);
+      S.thinkUntil = now + 15000;
       if (S.mode !== "speaking") setState("thinking", "ACCESSING MEMORY");
       if (FOLLOW && ids.length) {
         const pts = ids.map((id) => nodesById.get(id)).filter((n) => n.x !== undefined);
@@ -340,24 +371,110 @@
         }
       }
     } else if (ev.type === "speaking") {
+      if (!ev.env || (ev.env.length === 1 && ev.env[0] === 0)) {
+        S.env = null; S.speakUntil = 0; S.amp = 0;
+        return;
+      }
       S.env = ev.env; S.step = ev.step || .04;
       const lag = (ev.delay || 0) + LAG;               // the Shortcut starts playing a moment after this arrives
       S.envStart = now + lag * 1000;
       S.speakUntil = S.envStart + (ev.duration || ev.env.length * S.step) * 1000;
-      S.listenUntil = 0;
+      S.listenUntil = 0; S.thinkUntil = 0;
       subsStart(ev.text, ev.env);
       setState("speaking", "SPEAKING");
     } else if (ev.type === "idle") {
-      S.listenUntil = 0;
-      if (S.mode !== "speaking") setState("idle", "STANDING BY");
+      S.listenUntil = 0; S.thinkUntil = 0;
+      if (S.mode !== "speaking") setState(idleMode(), idleLabel());
     }
+  }
+
+  // ---- desk state sync: polls /desk/state every 2.5s so #state reflects live LISTENING / THINKING / SPEAKING / MUTED / STANDING BY
+  const HUD_BASE = location.pathname.replace(/\/hud\/?$/, "").replace(/\/$/, "");
+  const deskPath = (p) => api(HUD_BASE + p);
+  const DIRECT = location.protocol === "http:" ? `http://${location.hostname}:8770` : "";
+
+  async function deskFetch(proxyPath, directPath, opts) {
+    const tryProxy = () => fetch(deskPath(proxyPath), opts).then(async (r) => {
+      const ct = r.headers.get("content-type") || "";
+      if (!ct.includes("json")) throw new Error(`HTTP ${r.status}`);
+      return r.json();
+    });
+    if (!D.direct) {
+      try { return await tryProxy(); }
+      catch (_) {}
+    }
+    if (!DIRECT) throw new Error("desk state unreachable");
+    const d = await fetch(DIRECT + directPath, opts).then((r) => r.json());
+    D.direct = true;
+    return d;
+  }
+
+  function syncDeskStatus(d) {
+    if (!d || typeof d !== "object" || !("connected" in d)) return;
+    const now = performance.now();
+    D.known = true;
+    D.connected = Boolean(d.connected);
+    D.muted = Boolean(d.muted);
+    D.session = Boolean(d.session_active || d.mic_active || d.active);
+    D.uiState = d.ui_state || "";
+
+    if (!D.sseOpen && $("state").textContent === "RECONNECTING") return;
+
+    // Never clobber an active speaking envelope animation
+    if (S.mode === "speaking" && now < S.speakUntil) return;
+
+    if (D.muted) {
+      S.listenUntil = 0; S.thinkUntil = 0;
+      if (S.mode !== "muted" || $("state").textContent !== "MUTED") setState("muted", "MUTED");
+      return;
+    }
+
+    if (D.connected && D.session) {
+      if (D.uiState === "thinking") {
+        S.listenUntil = 0;
+        if (S.mode !== "thinking") setState("thinking", "THINKING");
+      } else if (D.uiState === "speaking") {
+        if (S.mode !== "speaking") setState("speaking", "SPEAKING");
+      } else {
+        // Desk mic is open and waiting for or capturing speech ("listening" / "user_speaking" / "interrupted")
+        S.listenUntil = Math.max(S.listenUntil, now + 3500);
+        wake(4000);
+        if (S.mode !== "listening" || $("state").textContent !== "LISTENING") {
+          setState("listening", "LISTENING");
+        }
+      }
+    } else {
+      // Desk mic is in standby; only revert to STANDING BY if no non-desk SSE listening window is active
+      if (S.mode === "muted" || (S.mode === "listening" && now > S.listenUntil) || (S.mode === "idle" && $("state").textContent !== "STANDING BY")) {
+        S.listenUntil = 0;
+        setState("idle", "STANDING BY");
+      }
+    }
+  }
+
+  function pollDesk() {
+    return deskFetch("/desk/state", "/api/desk/state", { cache: "no-store" })
+      .then(syncDeskStatus)
+      .catch(() => { D.direct = false; });
   }
 
   function connect() {
     const es = new EventSource(api("/events"));
-    es.onopen = () => { if (S.mode === "idle" || $("state").textContent === "CONNECTING") setState("idle", "STANDING BY"); };
-    es.onmessage = (m) => { try { onEvent(JSON.parse(m.data)); } catch (e) { /* ignore bad events */ } };
-    es.onerror = () => setState(S.mode, "RECONNECTING");
+    es.onopen = () => {
+      D.sseOpen = true;
+      if (S.mode === "idle" || S.mode === "muted" || $("state").textContent === "CONNECTING" || $("state").textContent === "RECONNECTING") {
+        setState(idleMode(), idleLabel());
+      }
+      pollDesk();
+    };
+    es.onmessage = (m) => {
+      try {
+        const ev = JSON.parse(m.data);
+        onEvent(ev);
+        if (ev.type === "listening" || ev.type === "idle") setTimeout(pollDesk, 250);
+      } catch (e) { /* ignore bad events */ }
+    };
+    es.onerror = () => { D.sseOpen = false; setState(S.mode, "RECONNECTING"); };
   }
 
   function start(data) {
@@ -408,9 +525,11 @@
     graph.d3Force("gravity", gravity);
     const resize = () => graph.width(innerWidth).height(innerHeight);
     addEventListener("resize", resize); resize();
-    setState("idle", "STANDING BY");
+    setState(idleMode(), idleLabel());
     requestAnimationFrame(tick);
     connect();
+    pollDesk();
+    setInterval(pollDesk, 2500);
     setInterval(() => fetch(api("/graph")).then((r) => r.json()).then((d) => {   // pick up new memories hourly
       if (d.nodes.length !== data.nodes.length) location.reload();
     }).catch(() => {}), 3600 * 1000);

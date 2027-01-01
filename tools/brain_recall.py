@@ -13,6 +13,7 @@ import re
 import sqlite3
 import sys
 from array import array
+from datetime import datetime, timedelta, timezone
 
 from common import DB_PATH
 from brain_index import embed
@@ -23,6 +24,18 @@ except ImportError:
     np = None
 
 _cache = {}
+RECENT_DAYS = 14     # a 'dropped' chat this recent is probably just unfinished
+
+
+def _outcome(outcome, updated):
+    if outcome == "dropped" and updated:
+        try:
+            when = datetime.strptime(updated, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            if datetime.now(timezone.utc) - when < timedelta(days=RECENT_DAYS):
+                return "recent"
+        except ValueError:
+            pass
+    return outcome or "unclassified"
 
 
 def _vectors(db):
@@ -74,7 +87,7 @@ def recall(query, k=5, min_similarity=0.55):
     out, seen_convs = [], set()
     for cid in sorted(fused, key=lambda c: -fused[c]):
         row = db.execute("""SELECT c.file, c.source, c.title, c.asked, c.question, c.answer,
-                                   v.outcome, v.ai_summary, v.url, c.conv_id
+                                   v.outcome, v.ai_summary, v.url, c.conv_id, v.updated
                             FROM chunks c LEFT JOIN convs v ON v.file = c.file WHERE c.id=?""", (cid,)).fetchone()
         if not row or row[9] in seen_convs:
             continue
@@ -84,7 +97,7 @@ def recall(query, k=5, min_similarity=0.55):
         seen_convs.add(row[9])
         out.append({"file": row[0], "source": row[1], "title": row[2], "asked": row[3],
                     "question": row[4][:400], "answer": (row[5] or "")[:600],
-                    "outcome": row[6] or "unclassified", "summary": row[7], "url": row[8],
+                    "outcome": _outcome(row[6], row[10]), "summary": row[7], "url": row[8],
                     "similarity": round(sim, 3) if sim is not None else None})
         if len(out) >= k:
             break

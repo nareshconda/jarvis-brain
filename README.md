@@ -120,6 +120,7 @@ HUD link options: `glow`, `subsize`, `sublag`, `lag`, `gravity`, `ring=0`, `subs
 | `GET /graph` | the memory as nodes and links, for the HUD |
 | `GET /events` | Server-Sent Events: `listening`, `recall`, `speaking`, `idle` |
 | `POST /speak` | reply audio (and text): measures loudness, tells every HUD to pulse |
+| `GET /desk/state`, `POST /desk/cmd` | what the [Jarvis](https://github.com/nareshconda/jarvis) voice program is doing, and its mute button |
 | `GET /event?type=` | `listening`, `thinking` or `idle`, from the wake-word listener |
 
 All endpoints except `/health`, `/hud` and `/static` need the token (`X-Token` header or `token=` parameter).
